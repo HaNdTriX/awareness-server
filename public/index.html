@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Awareness Debug Client</title>
+    <style>
+      :root {
+        --bg: #f4efe7;
+        --surface: #fffaf3;
+        --ink: #21180f;
+        --accent: #c2410c;
+        --border: #d8c5af;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+        background:
+          radial-gradient(circle at 5% 10%, #ffe9cc 0, transparent 40%),
+          var(--bg);
+        color: var(--ink);
+        min-height: 100vh;
+      }
+
+      .layout {
+        display: grid;
+        grid-template-columns: 320px 1fr;
+        gap: 16px;
+        padding: 16px;
+      }
+
+      .panel {
+        background: var(--surface);
+        border: 2px solid var(--border);
+        border-radius: 14px;
+        padding: 14px;
+      }
+
+      .stack {
+        display: grid;
+        gap: 10px;
+      }
+      label {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+      }
+
+      input,
+      select,
+      button {
+        width: 100%;
+        padding: 8px;
+        border: 1px solid #c1a688;
+        border-radius: 8px;
+        font-size: 14px;
+      }
+
+      button {
+        cursor: pointer;
+        color: white;
+        background: var(--accent);
+        border: 1px solid #7c2d12;
+      }
+
+      #stage {
+        position: relative;
+        min-height: 75vh;
+        border: 2px dashed var(--border);
+        border-radius: 16px;
+        overflow: hidden;
+        background: linear-gradient(160deg, #fff7ec, #fff0db);
+      }
+
+      .cursor {
+        position: absolute;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+        transition:
+          left 0.06s linear,
+          top 0.06s linear;
+      }
+
+      .dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 999px;
+        border: 2px solid #fff;
+      }
+
+      .tag {
+        margin-top: 4px;
+        padding: 2px 6px;
+        border-radius: 10px;
+        font-size: 11px;
+        color: #fff;
+        display: inline-block;
+      }
+
+      #logs {
+        max-height: 210px;
+        overflow: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px;
+        background: #fff;
+      }
+
+      @media (max-width: 900px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <main class="layout">
+        <section class="panel stack">
+          <h2>Awareness Debug</h2>
+          <label for="room">Room</label>
+          <input id="room" v-model="room" />
+
+          <label for="name">Name</label>
+          <input id="name" v-model="name" />
+
+          <label for="userState">State</label>
+          <select id="userState" v-model="userState" @change="onStateChange">
+            <option value="idle">idle</option>
+            <option value="typing">typing</option>
+            <option value="away">away</option>
+          </select>
+
+          <button
+            type="button"
+            :disabled="connectionStatus === 'connecting'"
+            @click="toggleConnection"
+          >
+            {{ connectionStatus === "connecting" ? "Connecting..." : isConnected
+            ? "Disconnect" : "Connect" }}
+          </button>
+
+          <label for="fieldA">Example Field A</label>
+          <input
+            id="fieldA"
+            placeholder="Focus me"
+            @focus="onFieldFocus('fieldA')"
+            @blur="onFieldBlur"
+          />
+
+          <label for="fieldB">Example Field B</label>
+          <input
+            id="fieldB"
+            placeholder="Or me"
+            @focus="onFieldFocus('fieldB')"
+            @blur="onFieldBlur"
+          />
+
+          <div>Active field: {{ localActiveFieldLabel }}</div>
+
+          <div>
+            <h3>Peers</h3>
+            <ul>
+              <li v-for="peer in peers" :key="peer.clientId">
+                {{ peer.name }} ({{ peer.state }}) @ {{ peer.fieldLabel }}
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <h3>Event Log</h3>
+            <div id="logs">
+              <div v-for="entry in logs" :key="entry.id">
+                [{{ entry.time }}] {{ entry.message }}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div id="stage" @mousemove="onStageMousemove">
+            <div
+              v-for="cursor in remoteCursors"
+              :key="cursor.clientId"
+              class="cursor"
+              :style="{ left: cursor.x + 'px', top: cursor.y + 'px' }"
+            >
+              <div class="dot" :style="{ background: cursor.color }"></div>
+              <div class="tag" :style="{ background: cursor.color }">
+                {{ cursor.tag }}
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module">
+      import { createApp } from "https://esm.sh/vue@3.5.20/dist/vue.esm-browser.js";
+      import { useAwarenessClient } from "./use-awareness-client.js";
+
+      createApp({
+        setup() {
+          const awareness = useAwarenessClient({
+            initialRoom: "demo-room",
+            initialName: "Guest",
+            initialUserState: "idle",
+          });
+
+          const onStateChange = () => {
+            awareness.setPresenceState(awareness.userState.value);
+          };
+
+          const onFieldFocus = (fieldId) => {
+            awareness.focusField(fieldId, fieldId);
+          };
+
+          const onFieldBlur = () => {
+            awareness.clearFocusedField();
+          };
+
+          const onStageMousemove = (event) => {
+            awareness.updateCursorFromMouseEvent(event);
+          };
+
+          const toggleConnection = () => {
+            if (awareness.isConnected.value) {
+              awareness.disconnect();
+              return;
+            }
+
+            awareness.connect();
+          };
+
+          return {
+            room: awareness.room,
+            name: awareness.name,
+            userState: awareness.userState,
+            connectionStatus: awareness.connectionStatus,
+            isConnected: awareness.isConnected,
+            peers: awareness.peers,
+            remoteCursors: awareness.remoteCursors,
+            logs: awareness.logs,
+            localActiveFieldLabel: awareness.localActiveFieldLabel,
+            toggleConnection,
+            onStateChange,
+            onFieldFocus,
+            onFieldBlur,
+            onStageMousemove,
+          };
+        },
+      }).mount("#app");
+    </script>
+  </body>
+</html>
