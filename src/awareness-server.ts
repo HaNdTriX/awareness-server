@@ -1,4 +1,3 @@
-import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import {
   Awareness,
@@ -9,46 +8,23 @@ import {
 import * as Y from "yjs";
 import { SnapshotStore } from "./persistence/snapshot-store.js";
 
-const MESSAGE_AWARENESS = 1;
-const MESSAGE_QUERY_AWARENESS = 3;
 const SYSTEM_ORIGIN = "server";
-const SOCKET_OPEN = 1;
 
-type SocketMessage = Buffer | ArrayBuffer | Uint8Array | Buffer[] | string;
-
-type RealtimeSocket = {
-  readyState: number;
-  send: (data: Uint8Array) => void;
-  on: {
-    (event: "message", listener: (rawData: SocketMessage) => void): void;
-    (event: "close" | "error", listener: () => void): void;
-  };
+export type RealtimeConnection = {
+  sendAwarenessUpdate: (awarenessUpdate: Uint8Array) => void;
 };
 
 type RoomContext = {
   doc: Y.Doc;
   awareness: Awareness;
-  sockets: Set<RealtimeSocket>;
-  controlledClientsBySocket: Map<RealtimeSocket, Set<number>>;
+  connections: Set<RealtimeConnection>;
+  controlledClientsByConnection: Map<RealtimeConnection, Set<number>>;
 };
 
 type AwarenessUpdateChange = {
   added: number[];
   updated: number[];
   removed: number[];
-};
-
-const encodeAwarenessMessage = (awarenessUpdate: Uint8Array): Uint8Array => {
-  const encoder = encoding.createEncoder();
-  encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
-  encoding.writeVarUint8Array(encoder, awarenessUpdate);
-  return encoding.toUint8Array(encoder);
-};
-
-const encodeQueryAwarenessMessage = (): Uint8Array => {
-  const encoder = encoding.createEncoder();
-  encoding.writeVarUint(encoder, MESSAGE_QUERY_AWARENESS);
-  return encoding.toUint8Array(encoder);
 };
 
 const decodeAwarenessClientIds = (update: Uint8Array): number[] => {
@@ -64,32 +40,6 @@ const decodeAwarenessClientIds = (update: Uint8Array): number[] => {
   }
 
   return clientIds;
-};
-
-const sendIfOpen = (socket: RealtimeSocket, message: Uint8Array): void => {
-  if (socket.readyState === SOCKET_OPEN) {
-    socket.send(message);
-  }
-};
-
-const toUint8Array = (rawData: SocketMessage): Uint8Array | null => {
-  if (typeof rawData === "string") {
-    return null;
-  }
-
-  if (rawData instanceof Buffer) {
-    return new Uint8Array(rawData);
-  }
-
-  if (rawData instanceof ArrayBuffer) {
-    return new Uint8Array(rawData);
-  }
-
-  if (Array.isArray(rawData)) {
-    return new Uint8Array(Buffer.concat(rawData));
-  }
-
-  return new Uint8Array(rawData);
 };
 
 export class AwarenessServer {
@@ -109,31 +59,12 @@ export class AwarenessServer {
     }
   }
 
-  public connect(roomId: string, socket: RealtimeSocket): void {
+  public connect(roomId: string, connection: RealtimeConnection): void {
     const room = this.getOrCreateRoom(roomId);
-    room.sockets.add(socket);
-    room.controlledClientsBySocket.set(socket, new Set<number>());
+    room.connections.add(connection);
+    room.controlledClientsByConnection.set(connection, new Set<number>());
 
-    this.sendCurrentRoomState(room, socket);
-
-    socket.on("message", (rawData) => {
-      const data = toUint8Array(rawData);
-      if (!data) {
-        return;
-      }
-
-      this.handleIncomingMessage(roomId, socket, data);
-    });
-
-    socket.on("close", () => {
-      void this.disconnect(roomId, socket);
-    });
-
-    socket.on("error", () => {
-      void this.disconnect(roomId, socket);
-    });
-
-    sendIfOpen(socket, encodeQueryAwarenessMessage());
+    this.sendCurrentRoomState(room, connection);
   }
 
   private getOrCreateRoom(roomId: string): RoomContext {
@@ -147,8 +78,8 @@ export class AwarenessServer {
     const room: RoomContext = {
       doc,
       awareness,
-      sockets: new Set<RealtimeSocket>(),
-      controlledClientsBySocket: new Map<RealtimeSocket, Set<number>>(),
+      connections: new Set<RealtimeConnection>(),
+      controlledClientsByConnection: new Map<RealtimeConnection, Set<number>>(),
     };
 
     awareness.on(
@@ -160,11 +91,10 @@ export class AwarenessServer {
         }
 
         const update = encodeAwarenessUpdate(awareness, changedClients);
-        const message = encodeAwarenessMessage(update);
 
-        for (const socket of room.sockets) {
-          if (socket !== origin) {
-            sendIfOpen(socket, message);
+        for (const connection of room.connections) {
+          if (connection !== origin) {
+            connection.sendAwarenessUpdate(update);
           }
         }
 
@@ -184,7 +114,7 @@ export class AwarenessServer {
 
   private sendCurrentRoomState(
     room: RoomContext,
-    socket: RealtimeSocket,
+    connection: RealtimeConnection,
   ): void {
     const currentClientIds = Array.from(room.awareness.getStates().keys());
     if (currentClientIds.length === 0) {
@@ -192,63 +122,50 @@ export class AwarenessServer {
     }
 
     const update = encodeAwarenessUpdate(room.awareness, currentClientIds);
-    sendIfOpen(socket, encodeAwarenessMessage(update));
+    connection.sendAwarenessUpdate(update);
   }
 
-  private handleIncomingMessage(
+  public handleIncomingAwarenessUpdate(
     roomId: string,
-    socket: RealtimeSocket,
-    rawMessage: Uint8Array,
+    connection: RealtimeConnection,
+    awarenessUpdate: Uint8Array,
   ): void {
     const room = this.rooms.get(roomId);
     if (!room) {
       return;
     }
-
-    const decoder = decoding.createDecoder(rawMessage);
-    const messageType = decoding.readVarUint(decoder);
-
-    if (messageType === MESSAGE_QUERY_AWARENESS) {
-      this.sendCurrentRoomState(room, socket);
-      return;
-    }
-
-    if (messageType !== MESSAGE_AWARENESS) {
-      return;
-    }
-
-    const awarenessUpdate = decoding.readVarUint8Array(decoder);
     const controlledClientIds = decodeAwarenessClientIds(awarenessUpdate);
-    room.controlledClientsBySocket.set(
-      socket,
+    room.controlledClientsByConnection.set(
+      connection,
       new Set<number>(controlledClientIds),
     );
 
-    applyAwarenessUpdate(room.awareness, awarenessUpdate, socket);
+    applyAwarenessUpdate(room.awareness, awarenessUpdate, connection);
   }
 
-  private async disconnect(
+  public async disconnect(
     roomId: string,
-    socket: RealtimeSocket,
+    connection: RealtimeConnection,
   ): Promise<void> {
     const room = this.rooms.get(roomId);
     if (!room) {
       return;
     }
 
-    const controlledClientIds = room.controlledClientsBySocket.get(socket);
+    const controlledClientIds =
+      room.controlledClientsByConnection.get(connection);
     if (controlledClientIds && controlledClientIds.size > 0) {
       removeAwarenessStates(
         room.awareness,
         Array.from(controlledClientIds),
-        socket,
+        connection,
       );
     }
 
-    room.sockets.delete(socket);
-    room.controlledClientsBySocket.delete(socket);
+    room.connections.delete(connection);
+    room.controlledClientsByConnection.delete(connection);
 
-    if (room.sockets.size === 0) {
+    if (room.connections.size === 0) {
       room.awareness.destroy();
       room.doc.destroy();
       this.rooms.delete(roomId);

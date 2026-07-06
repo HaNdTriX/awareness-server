@@ -4,9 +4,9 @@ Awareness-only realtime server built on Yjs awareness protocol.
 
 This project provides:
 
-- A WebSocket awareness relay with room support.
+- An SSE awareness stream with room support.
 - Awareness snapshot persistence with TTL-based recovery.
-- Strict origin checks for both HTTP and WebSocket upgrades.
+- Strict origin checks for HTTP endpoints.
 - A browser-based debug client in `public/` for local testing.
 
 ## Features
@@ -17,14 +17,13 @@ This project provides:
   - Sends current room state to newly connected clients.
 
 - Awareness protocol handling
-  - Handles awareness update messages (`messageType = 1`).
-  - Handles awareness query messages (`messageType = 3`).
-  - Ignores unsupported message types safely.
+  - Accepts awareness updates via HTTP as base64 payloads.
+  - Streams room awareness updates to clients over SSE.
 
 - Room lifecycle management
   - Creates room context on first connect.
-  - Tracks which awareness client IDs each socket controls.
-  - Removes controlled client states on socket close/error.
+  - Tracks which awareness client IDs each SSE connection controls.
+  - Removes controlled client states on stream close.
   - Cleans up empty rooms and destroyed Yjs docs.
 
 - Snapshot persistence
@@ -44,7 +43,7 @@ This project provides:
     - Event log
 
 - Security and validation
-  - Origin allowlist for CORS and WebSocket upgrades.
+  - Origin allowlist for CORS and awareness endpoints.
   - Config parsing and defaults via Zod.
 
 ## Tech Stack
@@ -52,7 +51,6 @@ This project provides:
 - Node.js 26+
 - TypeScript
 - Express 5
-- ws
 - Yjs + y-protocols
 - Zod
 
@@ -60,7 +58,7 @@ This project provides:
 
 ```text
 src/
-  index.ts                     # HTTP + WebSocket bootstrap
+  index.ts                     # HTTP + SSE bootstrap
   awareness-server.ts          # Awareness room logic and message handling
   config.ts                    # Environment config + origin checks
   types.ts                     # Shared state and persistence types
@@ -133,7 +131,7 @@ Environment variables:
 Notes:
 
 - Requests without an `Origin` header are allowed.
-- Origin checks are enforced for both CORS and WebSocket upgrades.
+- Origin checks are enforced for CORS and awareness endpoints.
 
 ## API
 
@@ -148,25 +146,30 @@ Notes:
 
 - Static files served from `public/` at `/`.
 
-### WebSocket
+### Realtime Endpoints
 
-Connect to:
+- `GET /events?room=<room-id>&connectionId=<optional-id>`
+  - Opens an SSE stream.
+  - Emits `ready` event with the resolved `connectionId`.
+  - Emits `awareness` events with base64-encoded awareness updates.
 
-```text
-ws://<host>:<port>/ws?room=<room-id>
+- `POST /awareness/update?room=<room-id>`
+  - Request body:
+
+```json
+{
+  "connectionId": "client-connection-id",
+  "awarenessUpdateBase64": "..."
+}
 ```
+
+- Response: `204 No Content` on success.
 
 Behavior:
 
 - If `room` is not set or blank, server uses `default-room`.
-- On connect, server sends current awareness state for that room.
-- Server broadcasts awareness updates to all peers except the origin socket.
-- Server requests awareness state with an initial query message.
-
-Protocol message types:
-
-- `1` = awareness update
-- `3` = awareness query
+- On stream connect, server sends current awareness state for that room.
+- Server broadcasts awareness updates to all peers except the origin connection.
 
 ## Persistence Model
 
@@ -218,7 +221,7 @@ Tip: open multiple browser tabs/windows to simulate multiple users.
 ## Development Notes
 
 - The server is awareness-only (no shared Yjs document content sync).
-- Socket types in the server are intentionally structural to keep strict typed linting clean.
+- Transport connection types in the server are intentionally structural to keep strict typed linting clean.
 - Node is run with `NODE_OPTIONS='--env-file=.env.development --localstorage-file=.localstorage'` in scripts.
 
 ## License

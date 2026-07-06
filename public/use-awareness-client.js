@@ -6,11 +6,6 @@ import {
 } from "https://esm.sh/vue@3.5.20/dist/vue.esm-browser.js";
 import * as Y from "https://esm.sh/yjs@13.6.31";
 import * as awarenessProtocol from "https://esm.sh/y-protocols@1.0.7/awareness.js";
-import * as encoding from "https://esm.sh/lib0@0.2.117/encoding";
-import * as decoding from "https://esm.sh/lib0@0.2.117/decoding";
-
-const MESSAGE_AWARENESS = 1;
-const MESSAGE_QUERY_AWARENESS = 3;
 const CURSOR_STALE_AFTER_MS = 15_000;
 const DEFAULT_COLORS = [
   "#dc2626",
@@ -45,7 +40,9 @@ export const useAwarenessClient = (options = {}) => {
   const awareness = new awarenessProtocol.Awareness(doc);
   const localColor = pickColor(colorPalette);
 
-  let ws = null;
+  let eventSource = null;
+  let connectionId = null;
+  let isIntentionalDisconnect = false;
   let logId = 0;
 
   const isConnected = computed(() => connectionStatus.value === "connected");
@@ -63,23 +60,40 @@ export const useAwarenessClient = (options = {}) => {
     }
   };
 
-  const encodeAwarenessMessage = (clientIds) => {
+  const encodeUpdateBase64 = (clientIds) => {
     const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(
       awareness,
       clientIds,
     );
-    const encoder = encoding.createEncoder();
-    encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
-    encoding.writeVarUint8Array(encoder, awarenessUpdate);
-    return encoding.toUint8Array(encoder);
+    let binary = "";
+    for (const value of awarenessUpdate) {
+      binary += String.fromCharCode(value);
+    }
+
+    return btoa(binary);
   };
 
-  const sendLocalState = () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+  const sendLocalState = async () => {
+    if (!connectionId || connectionStatus.value !== "connected") {
       return;
     }
 
-    ws.send(encodeAwarenessMessage([doc.clientID]));
+    const safeRoom = encodeURIComponent(room.value || "demo-room");
+    const response = await fetch(`/awareness/update?room=${safeRoom}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      credentials: "include",
+      body: JSON.stringify({
+        connectionId,
+        awarenessUpdateBase64: encodeUpdateBase64([doc.clientID]),
+      }),
+    });
+
+    if (!response.ok && connectionStatus.value !== "disconnected") {
+      addLog(`update rejected (${response.status})`);
+    }
   };
 
   const syncDerivedState = () => {
@@ -141,23 +155,32 @@ export const useAwarenessClient = (options = {}) => {
     if (origin === "local") {
       const changed = [...added, ...updated, ...removed];
       if (changed.length > 0) {
-        sendLocalState();
+        void sendLocalState();
       }
     }
   });
 
   const connect = () => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (eventSource) {
       return;
     }
 
-    const protocol = location.protocol === "https:" ? "wss" : "ws";
+    isIntentionalDisconnect = false;
     const safeRoom = encodeURIComponent(room.value || "demo-room");
-    ws = new WebSocket(`${protocol}://${location.host}/ws?room=${safeRoom}`);
-    ws.binaryType = "arraybuffer";
+    eventSource = new EventSource(`/events?room=${safeRoom}`, {
+      withCredentials: true,
+    });
     connectionStatus.value = "connecting";
 
-    ws.onopen = () => {
+    eventSource.addEventListener("ready", async (event) => {
+      connectionId = event.data;
+
+      if (connectionStatus.value === "connected") {
+        await sendLocalState();
+      }
+    });
+
+    eventSource.onopen = async () => {
       connectionStatus.value = "connected";
       addLog("connected");
 
@@ -169,44 +192,42 @@ export const useAwarenessClient = (options = {}) => {
         updatedAt: Date.now(),
       });
 
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, MESSAGE_QUERY_AWARENESS);
-      ws.send(encoding.toUint8Array(encoder));
-      sendLocalState();
+      await sendLocalState();
     };
 
-    ws.onerror = () => {
-      connectionStatus.value = "error";
-      addLog("socket error");
-    };
-
-    ws.onclose = () => {
-      connectionStatus.value = "disconnected";
-      addLog("disconnected");
-    };
-
-    ws.onmessage = (event) => {
-      const decoder = decoding.createDecoder(new Uint8Array(event.data));
-      const messageType = decoding.readVarUint(decoder);
-
-      if (messageType !== MESSAGE_AWARENESS) {
+    eventSource.onerror = () => {
+      if (isIntentionalDisconnect) {
         return;
       }
 
-      const update = decoding.readVarUint8Array(decoder);
-      awarenessProtocol.applyAwarenessUpdate(awareness, update, "remote");
+      connectionStatus.value = "error";
+      addLog("event stream error");
     };
+
+    eventSource.addEventListener("awareness", (event) => {
+      const rawUpdate = atob(event.data);
+      const update = new Uint8Array(rawUpdate.length);
+      for (let index = 0; index < rawUpdate.length; index += 1) {
+        update[index] = rawUpdate.charCodeAt(index);
+      }
+
+      awarenessProtocol.applyAwarenessUpdate(awareness, update, "remote");
+    });
   };
 
   const disconnect = () => {
-    if (!ws) {
+    if (!eventSource) {
       return;
     }
 
+    isIntentionalDisconnect = true;
     awareness.setLocalState(null);
-    sendLocalState();
-    ws.close();
-    ws = null;
+    void sendLocalState();
+    eventSource.close();
+    eventSource = null;
+    connectionId = null;
+    connectionStatus.value = "disconnected";
+    addLog("disconnected");
   };
 
   const setPresenceState = (nextState) => {
